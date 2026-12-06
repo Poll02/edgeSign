@@ -1,0 +1,15 @@
+# Python / Docker
+__pycache__/
+*.pyc
+.venv/
+.env
+
+# Segreti e chiavi crittografiche
+*.pem
+*.key
+serviceAccountKey.json
+google-services.json
+
+# macOS / IDE
+.DS_Store
+.idea/
