@@ -1,3 +1,4 @@
+import binascii
 import json
 import os
 import time
@@ -12,10 +13,52 @@ from crypto_utils import (
     sign_cloud_manifest,
     verify_edge_manifest,
 )
-from firebase_client import store_capture
+from firebase_client import claim_capture_id, store_capture
 from redaction import redact_image
 
 app = Flask(__name__)
+MAX_MANIFEST_AGE_SEC = int(os.environ.get("MAX_MANIFEST_AGE_SEC", "300"))
+
+
+def _validate_manifest_freshness(manifest: dict):
+    """Validate capture_id UUID format and timestamp_utc freshness window."""
+    raw_capture_id = manifest.get("capture_id")
+    if not isinstance(raw_capture_id, str) or not raw_capture_id.strip():
+        return None, ({"status": "rejected", "error": "Missing or invalid 'capture_id'"}, 403)
+
+    try:
+        capture_id = str(uuid.UUID(raw_capture_id))
+    except ValueError:
+        return None, ({"status": "rejected", "error": "Invalid 'capture_id' UUID format"}, 403)
+
+    raw_timestamp = manifest.get("timestamp_utc")
+    if not isinstance(raw_timestamp, str) or not raw_timestamp.strip():
+        return None, ({"status": "rejected", "error": "Missing or invalid 'timestamp_utc'"}, 403)
+
+    try:
+        manifest_ts = datetime.fromisoformat(raw_timestamp)
+    except ValueError:
+        return None, ({"status": "rejected", "error": "Invalid 'timestamp_utc' ISO-8601 format"}, 403)
+
+    if manifest_ts.tzinfo is None:
+        return None, (
+            {"status": "rejected", "error": "Manifest 'timestamp_utc' must include timezone"},
+            403,
+        )
+
+    age_seconds = abs((datetime.now(timezone.utc) - manifest_ts).total_seconds())
+    if age_seconds > MAX_MANIFEST_AGE_SEC:
+        return None, (
+            {
+                "status": "rejected",
+                "error": "Manifest timestamp outside freshness window",
+                "age_seconds": round(age_seconds, 3),
+                "max_age_seconds": MAX_MANIFEST_AGE_SEC,
+            },
+            403,
+        )
+
+    return capture_id, None
 
 
 @app.route("/health", methods=["GET"])
@@ -46,15 +89,26 @@ def verify_and_store():
     except json.JSONDecodeError:
         return jsonify({"error": "JSON non valido in 'manifest' o 'edge_metrics'"}), 400
 
-    algorithm = manifest.get("algorithm", "ML-DSA-44")
-    capture_id = manifest.get("capture_id", str(uuid.uuid4()))
+    if not isinstance(manifest, dict) or not isinstance(edge_metrics, dict):
+        return jsonify({"error": "'manifest' and 'edge_metrics' must be JSON objects"}), 400
 
-    # 1. Verifica integrità immagine (SHA-256)
+    # 1. Anti-replay freshness checks before cryptographic verification
+    capture_id, rejection = _validate_manifest_freshness(manifest)
+    if rejection is not None:
+        body, status_code = rejection
+        return jsonify(body), status_code
+
+    algorithm = manifest.get("algorithm", "ML-DSA-44")
+
+    # 2. Verify redacted image integrity (SHA-256)
     computed_hash = sha256_hex(image_bytes)
     hash_ok = computed_hash == manifest.get("sha256_redacted")
 
-    # 2. Verifica firma digitale con chiave pubblica dell'Edge
-    sig_ok, verify_ms = verify_edge_manifest(manifest, signature_b64, algorithm)
+    # 3. Verify Edge digital signature
+    try:
+        sig_ok, verify_ms = verify_edge_manifest(manifest, signature_b64, algorithm)
+    except (ValueError, binascii.Error, AttributeError):
+        sig_ok, verify_ms = False, 0.0
 
     if not (hash_ok and sig_ok):
         return (
@@ -69,7 +123,20 @@ def verify_and_store():
             400,
         )
 
-    # 3. Salvataggio su Firebase Storage + Realtime Database
+    # 4. Atomically claim capture_id in Firebase RTDB before Storage upload
+    if not claim_capture_id(capture_id, uid):
+        return (
+            jsonify(
+                {
+                    "status": "replay",
+                    "capture_id": capture_id,
+                    "error": "Capture ID already used",
+                }
+            ),
+            409,
+        )
+
+    # 5. Save to Firebase Storage + Realtime Database
     record = {
         "capture_id": capture_id,
         "mode": "edge",

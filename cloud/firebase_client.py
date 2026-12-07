@@ -1,11 +1,16 @@
 import os
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 import firebase_admin
 from firebase_admin import credentials, db, storage
 
 _initialized = False
+
+
+class _CaptureAlreadyClaimedError(Exception):
+    """Internal sentinel raised inside an RTDB transaction when capture_id exists."""
 
 
 def init_firebase():
@@ -30,6 +35,27 @@ def init_firebase():
         firebase_admin.initialize_app(options=options)
 
     _initialized = True
+
+
+def claim_capture_id(capture_id: str, uid: str) -> bool:
+    """Atomically claim a capture_id in Firebase RTDB; return False on replay."""
+    init_firebase()
+    ref = db.reference(f"used_capture_ids/{capture_id}")
+    claim_record = {
+        "uid": uid,
+        "claimed_at_utc": datetime.now(timezone.utc).isoformat(),
+    }
+
+    def _claim_transaction(current_value):
+        if current_value is not None:
+            raise _CaptureAlreadyClaimedError()
+        return claim_record
+
+    try:
+        ref.transaction(_claim_transaction)
+        return True
+    except _CaptureAlreadyClaimedError:
+        return False
 
 
 def store_capture(uid: str, capture_id: str, image_bytes: bytes, record: dict):
