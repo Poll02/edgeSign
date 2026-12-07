@@ -168,26 +168,27 @@ python3 benchmark/run_benchmark.py --replot-only
 
 ### Summary (Warm Mean ± Std, p95)
 
+Both tiers execute the identical **YuNet** redaction pipeline (`MAX_IMAGE_DIM=1280`, `JPEG_QUALITY=80`, detecting `8/8` faces across every configuration), ensuring a controlled architectural comparison.
+
 | Tier | Architecture | Algorithm | Upstream Payload | Bandwidth Saved | Client E2E Latency (ms) | E2E p95 (ms) | CV Redaction (ms) | Sign / Verify (ms) |
 | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Small (~50 KB)** | 3-Tier | ML-DSA-44 | `48.4 KB` | `3.03%` | `1,374.8 ± 385.6` | `1,890.2` | `24.8` | `27.6` / `16.1` |
-| **Small (~50 KB)** | 3-Tier | ECDSA | `48.4 KB` | `3.03%` | `1,218.6 ± 339.3` | `1,767.9` | `24.5` | `0.64` / `0.23` |
-| **Small (~50 KB)** | 2-Tier | ML-DSA-44 | `49.9 KB` | `0.00%` | `873.0 ± 370.8` | `1,513.6` | `187.0` | `108.3` / `—` |
-| **Small (~50 KB)** | 2-Tier | ECDSA | `49.9 KB` | `0.00%` | `706.5 ± 241.0` | `1,079.4` | `181.2` | `0.30` / `—` |
-| **Medium (~500 KB)** | 3-Tier | ML-DSA-44 | `207.1 KB` | **`58.80%`** | `1,557.7 ± 286.2` | `1,986.3` | `136.3` | `32.1` / `16.2` |
-| **Medium (~500 KB)** | 3-Tier | ECDSA | `207.1 KB` | **`58.80%`** | `1,603.9 ± 582.9` | `2,486.7` | `117.4` | `0.18` / `0.24` |
-| **Medium (~500 KB)** | 2-Tier | ML-DSA-44 | `502.6 KB` | `0.00%` | `2,752.2 ± 266.8` | `3,257.7` | `1,898.6` | `101.5` / `—` |
-| **Medium (~500 KB)** | 2-Tier | ECDSA | `502.6 KB` | `0.00%` | `2,543.9 ± 107.0` | `2,706.9` | `1,892.2` | `0.23` / `—` |
-| **High-Res (~3.4 MB)** | 3-Tier | ML-DSA-44 | `210.6 KB` | **`93.93%`** | `2,001.1 ± 741.8` | `3,186.1` | `243.0` | `26.2` / `16.5` |
-| **High-Res (~3.4 MB)** | 3-Tier | ECDSA | `210.6 KB` | **`93.93%`** | `1,794.1 ± 588.6` | `2,967.2` | `213.1` | `0.40` / `0.22` |
-| **High-Res (~3.4 MB)** | 2-Tier | ML-DSA-44 | `3,469.7 KB` | `0.00%` | `5,193.5 ± 1656.5` | `7,580.1` | `2,292.6` | `175.9` / `—` |
-| **High-Res (~3.4 MB)** | 2-Tier | ECDSA | `3,469.7 KB` | `0.00%` | `4,631.9 ± 447.2` | `5,314.8` | `2,247.1` | `0.30` / `—` |
+| **Small (~50 KB)** | 3-Tier | ML-DSA-44 | `48.4 KB` | `3.03%` | `1,060.8 ± 417.2` | `1,684.6` | `40.9` | `26.7` / `16.7` |
+| **Small (~50 KB)** | 3-Tier | ECDSA | `48.4 KB` | `3.03%` | `950.2 ± 320.7` | `1,580.3` | `18.8` | `0.44` / `0.26` |
+| **Small (~50 KB)** | 2-Tier | ML-DSA-44 | `49.9 KB` | `0.00%` | `555.7 ± 268.9` | `1,048.6` | `20.6` | `85.3` / `—` |
+| **Small (~50 KB)** | 2-Tier | ECDSA | `49.9 KB` | `0.00%` | `467.2 ± 412.8` | `1,074.6` | `22.9` | `0.22` / `—` |
+| **Medium (~500 KB)** | 3-Tier | ML-DSA-44 | `207.1 KB` | **`58.80%`** | `1,409.9 ± 331.8` | `2,051.4` | `158.7` | `33.1` / `17.4` |
+| **Medium (~500 KB)** | 3-Tier | ECDSA | `207.1 KB` | **`58.80%`** | `1,383.4 ± 495.4` | `2,176.1` | `117.3` | `0.22` / `0.29` |
+| **Medium (~500 KB)** | 2-Tier | ML-DSA-44 | `502.6 KB` | `0.00%` | `1,094.4 ± 248.1` | `1,483.3` | `335.8` | `97.5` / `—` |
+| **Medium (~500 KB)** | 2-Tier | ECDSA | `502.6 KB` | `0.00%` | `885.7 ± 181.7` | `1,181.2` | `263.0` | `0.24` / `—` |
+| **High-Res (~3.4 MB)** | 3-Tier | ML-DSA-44 | `210.6 KB` | **`93.93%`** | `1,611.0 ± 308.4` | `2,113.9` | `240.8` | `28.6` / `16.5` |
+| **High-Res (~3.4 MB)** | 3-Tier | ECDSA | `210.6 KB` | **`93.93%`** | `1,433.4 ± 302.3` | `1,932.2` | `215.8` | `0.31` / `0.34` |
+| **High-Res (~3.4 MB)** | 2-Tier | ML-DSA-44 | `3,469.7 KB` | `0.00%` | `3,127.3 ± 509.7` | `3,778.1` | `551.4` | `94.6` / `—` |
+| **High-Res (~3.4 MB)** | 2-Tier | ECDSA | `3,469.7 KB` | `0.00%` | `2,831.8 ± 680.8` | `3,887.8` | `560.0` | `0.23` / `—` |
 
 ### Key Findings & Methodological Notes
-* **Bandwidth Savings:** Edge downscaling (`MAX_IMAGE_DIM=1280`) and redaction cut upstream payload by **58.80%** on medium images and **93.93%** on high-res smartphone photos (`3,469.7 KB → 210.6 KB`).
-* **Latency Crossover:** On tiny `~50 KB` payloads, 2-Tier avoids the extra Edge hop (`706–873 ms` vs. `1,219–1,375 ms`), though 3-Tier still preserves local privacy. Starting at **Medium (~500 KB)** and **High-Res (~3.4 MB)**, 3-Tier becomes **~1.6×–1.8×** and **~2.6× faster** end-to-end because local YuNet redaction (`~117–243 ms`) and reduced upload size outweigh the extra hop compared to serverless Cloud Run CPU redaction + full-payload transfer (`~2.5–5.2 s`).
-* **Detection Consistency:** Edge YuNet detected all `8/8` faces across all three tiers, whereas the 2-Tier Cloud Haar Cascade detector varied (`1` on Small, `11` on Medium, `10` on High-Res).
-* **Post-Quantum Overhead (`ML-DSA-44`):** Signature size increases from `~71 B` (ECDSA DER) to `2,420 B` (negligible relative to `~210 KB` images). `dilithium-py` is a pure-Python implementation, yielding `~26–32 ms` Edge signing (`~102–176 ms` on Cloud Run CPU) and `~16 ms` verification, compared to `<1 ms` expected in native C/`liboqs` implementations.
+* **Bandwidth Savings:** Edge downscaling (`MAX_IMAGE_DIM=1280`) and redaction cut upstream payload by **58.80%** on medium images (`502.6 KB → 207.1 KB`) and **93.93%** on high-res smartphone photos (`3,469.7 KB → 210.6 KB`).
+* **Latency Crossover:** On **Small (~50 KB)** and **Medium (~500 KB)** payloads, 2-Tier is faster end-to-end (`467–556 ms` and `886–1,094 ms` vs. `950–1,061 ms` and `1,383–1,410 ms`) because it avoids the extra Edge hop, at the cost of sending unredacted images to the Cloud and `2.4×` more upstream data on Medium. On **High-Res (~3.4 MB)** smartphone photos, 3-Tier becomes **~1.9×–2.0× faster** (`1,433–1,611 ms` vs. `2,832–3,127 ms`) because uploading raw megabytes (`2.17–2.37 s` network) plus serverless Cloud Run decode/CV (`~551–560 ms`) exceeds local Edge redaction (`~216–241 ms`) plus transferring only `210.6 KB`.
+* **Post-Quantum Overhead (`ML-DSA-44`):** Signature size increases from `~71 B` (ECDSA DER) to `2,420 B` (~1.1% of a `~210 KB` image). `dilithium-py` is a pure-Python implementation, yielding `~27–33 ms` Edge signing (`~85–98 ms` on Cloud Run CPU) and `~17 ms` verification, compared to `<1 ms` expected in native C/`liboqs` implementations.
 
 ![Latency Breakdown](benchmark/results/charts/latency_breakdown.png)
 ![Bandwidth Savings](benchmark/results/charts/bandwidth_savings.png)

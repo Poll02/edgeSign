@@ -501,7 +501,7 @@ def plot_pqc_overhead(summary_rows: List[Dict[str, Any]], out_path: Path) -> Non
     ax1.grid(axis="y", linestyle="--", alpha=0.35)
     ax1.set_axisbelow(True)
     ax1.set_xlabel(
-        "Note: dilithium-py is pure Python (~26–32 ms Edge sign vs <1 ms in C/liboqs)",
+        "Note: dilithium-py is pure Python (~27–33 ms Edge sign vs <1 ms in C/liboqs)",
         fontsize=8,
         color="#555555",
         labelpad=8,
