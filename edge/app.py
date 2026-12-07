@@ -5,6 +5,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 
+import requests
 from flask import Flask, jsonify, request
 
 from crypto_utils import get_public_keys, sha256_hex, sign_manifest, verify_manifest
@@ -12,11 +13,19 @@ from redaction import redact_image
 
 app = Flask(__name__)
 EDGE_ID = os.environ.get("EDGE_ID", "edge-local-01")
+CLOUD_URL = os.environ.get("CLOUD_URL", "").rstrip("/")
 
 
 @app.route("/health", methods=["GET"])
 def health():
-    return jsonify({"status": "ok", "tier": "edge", "edge_id": EDGE_ID})
+    return jsonify(
+        {
+            "status": "ok",
+            "tier": "edge",
+            "edge_id": EDGE_ID,
+            "cloud_url": CLOUD_URL or None,
+        }
+    )
 
 
 @app.route("/public-keys", methods=["GET"])
@@ -32,7 +41,10 @@ def process_image():
         return jsonify({"error": "Campo 'image' mancante"}), 400
 
     image_bytes = request.files["image"].read()
+    uid = request.form.get("uid", "test-user")
     algorithm = request.form.get("algorithm", "ML-DSA-44")
+    forward_to_cloud = request.form.get("forward_to_cloud", "true").lower() == "true"
+
     raw_meta = request.form.get("metadata", "{}")
     try:
         device_metadata = json.loads(raw_meta)
@@ -43,7 +55,7 @@ def process_image():
     orig_size = len(image_bytes)
     orig_hash = sha256_hex(image_bytes)
     redacted_bytes, bboxes, cv_ms = redact_image(image_bytes)
-    del image_bytes  # L'originale non lascia la RAM dell'Edge
+    del image_bytes
 
     # 2. Costruzione manifest + firma digitale
     redacted_hash = sha256_hex(redacted_bytes)
@@ -63,22 +75,67 @@ def process_image():
     }
 
     sig_b64, sig_bytes, sign_ms = sign_manifest(manifest, algorithm)
-    total_edge_ms = round((time.perf_counter() - t_start) * 1000, 3)
+    edge_only_ms = round((time.perf_counter() - t_start) * 1000, 3)
+
+    edge_metrics = {
+        "orig_bytes": orig_size,
+        "redacted_bytes": len(redacted_bytes),
+        "bandwidth_saved_pct": round((1 - len(redacted_bytes) / orig_size) * 100, 2),
+        "signature_bytes": sig_bytes,
+        "cv_ms": cv_ms,
+        "sign_ms": sign_ms,
+        "total_edge_ms": edge_only_ms,
+    }
+
+    # 3. Inoltro al Cloud Run (/verify-and-store) se CLOUD_URL è configurato
+    cloud_result = None
+    edge_to_cloud_ms = None
+
+    if CLOUD_URL and forward_to_cloud:
+        t_fwd = time.perf_counter()
+        try:
+            resp = requests.post(
+                f"{CLOUD_URL}/verify-and-store",
+                files={"image": (f"{capture_id}.jpg", redacted_bytes, "image/jpeg")},
+                data={
+                    "uid": uid,
+                    "manifest": json.dumps(manifest),
+                    "signature_b64": sig_b64,
+                    "edge_metrics": json.dumps(edge_metrics),
+                },
+                timeout=30,
+            )
+            edge_to_cloud_ms = round((time.perf_counter() - t_fwd) * 1000, 3)
+            if resp.status_code != 200:
+                return (
+                    jsonify(
+                        {
+                            "error": "Verifica o salvataggio Cloud fallito",
+                            "cloud_status": resp.status_code,
+                            "cloud_body": resp.text,
+                        }
+                    ),
+                    502,
+                )
+            cloud_result = resp.json()
+        except requests.RequestException as exc:
+            return jsonify({"error": f"Errore connessione al Cloud: {exc}"}), 502
+
+    total_pipeline_ms = round((time.perf_counter() - t_start) * 1000, 3)
 
     return jsonify(
         {
             "capture_id": capture_id,
+            "status": cloud_result["status"] if cloud_result else "signed_local_only",
+            "storage_path": cloud_result.get("storage_path") if cloud_result else None,
             "manifest": manifest,
             "signature_b64": sig_b64,
             "redacted_image_b64": base64.b64encode(redacted_bytes).decode("utf-8"),
             "metrics": {
-                "orig_bytes": orig_size,
-                "redacted_bytes": len(redacted_bytes),
-                "bandwidth_saved_pct": round((1 - len(redacted_bytes) / orig_size) * 100, 2),
-                "signature_bytes": sig_bytes,
-                "cv_ms": cv_ms,
-                "sign_ms": sign_ms,
-                "total_edge_ms": total_edge_ms,
+                **edge_metrics,
+                "edge_to_cloud_ms": edge_to_cloud_ms,
+                "cloud_metrics": cloud_result.get("metrics") if cloud_result else None,
+                "total_pipeline_ms": total_pipeline_ms,
             },
         }
     )
