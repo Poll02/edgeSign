@@ -61,6 +61,12 @@ edgesign/
     ├── requirements.txt
     ├── edge_public_keys/     # Registered trusted Edge public keys
     └── serviceAccountKey.json # Firebase Admin credentials (git-ignored)
+├── tests/                    # Adversarial security & anti-replay E2E suite
+│   └── test_security.py
+└── benchmark/                # Phase 4 benchmarking harness, assets & charts
+    ├── run_benchmark.py
+    ├── assets/               # 3 calibrated image tiers (small, medium, high-res)
+    └── results/              # raw_runs.csv, summary_stats.csv & charts/
 ```
 
 ---
@@ -136,35 +142,66 @@ curl [http://127.0.0.1:5001/health](http://127.0.0.1:5001/health)
 
 ---
 
-## Preliminary Validation Results (Warm 3-Tier Run)
+## Adversarial Security & Anti-Replay Verification
 
-End-to-end validation using a sample portrait (`22,861 B`) with **ML-DSA-44** on a warm Cloud Run instance:
+`/verify-and-store` enforces two anti-replay defenses in addition to SHA-256 + EUF-CMA signature verification:
+1. **Freshness Window (`±300s`, `MAX_MANIFEST_AGE_SEC`):** validates `capture_id` (UUID) and `timestamp_utc` (timezone-aware ISO-8601) before running signature verification (`403` on missing, malformed, or stale manifests).
+2. **Atomic Replay Lock:** after signature verification and prior to Firebase Storage upload, atomically claims `used_capture_ids/{capture_id}` via a Firebase Realtime Database `transaction()` (`409` on duplicate/replay, safe across stateless Cloud Run instances).
 
-| Metric | Measured Value |
-| :--- | :--- |
-| Original Payload Size | `22,861 B` |
-| Redacted Payload Size | `16,221 B` |
-| **Upstream Bandwidth Saved** | **29.05%** |
-| ML-DSA-44 Signature Size | `2,420 B` |
-| Edge CV Redaction (`cv_ms`) | `99.53 ms` |
-| Edge PQC Signing (`sign_ms`) | `49.19 ms` |
-| Total Edge Processing (`total_edge_ms`) | `152.21 ms` |
-| Cloud Signature Verification (`verify_ms`) | `13.42 ms` |
-| Firebase Storage + RTDB Write (`firebase_ms`) | `195.24 ms` |
-| Total Cloud Processing (`total_cloud_ms`) | `211.15 ms` |
-| **Total 3-Tier Pipeline Latency** | **`1,504.85 ms`** |
+Run the end-to-end adversarial suite (against local Edge + deployed Cloud Run) for both `ML-DSA-44` and `ECDSA`:
+```bash
+python3 tests/test_security.py
+```
+Covers 1-bit image flip, metadata tampering (`device_metadata.pitch`), recomputed hash with original signature, 1-bit signature flip, stale timestamp (`> 5 min` → `403`), and valid upload (`200`) followed by immediate exact replay (`409`).
 
-*(Full multi-run statistical benchmarks comparing 3-Tier vs 2-Tier and ML-DSA-44 vs ECDSA across multiple image resolutions will be added in Phase 4.)*
+---
+
+## Phase 4 — Automated Benchmark Results (15 Warm Runs / Config)
+
+Benchmarks were executed across **3 image size tiers** (`480×320` / `51.1 KB`, `2048×1365` / `514.7 KB`, `4941×3294` / `3.55 MB`, derived from the same 8-face portrait), **2 architectures** (`3-Tier` Edge+Cloud vs. `2-Tier` direct-to-Cloud), and **2 signature schemes** (`ML-DSA-44` vs. `ECDSA P-256`). Cold/warm-up probes were isolated from **15 interleaved warm iterations** per configuration (`180` warm runs total).
+
+Reproduce the full benchmark or regenerate charts from `benchmark/results/raw_runs.csv`:
+```bash
+python3 benchmark/run_benchmark.py --runs 15
+python3 benchmark/run_benchmark.py --replot-only
+```
+
+### Summary (Warm Mean ± Std, p95)
+
+| Tier | Architecture | Algorithm | Upstream Payload | Bandwidth Saved | Client E2E Latency (ms) | E2E p95 (ms) | CV Redaction (ms) | Sign / Verify (ms) |
+| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Small (~50 KB)** | 3-Tier | ML-DSA-44 | `48.4 KB` | `3.03%` | `1,374.8 ± 385.6` | `1,890.2` | `24.8` | `27.6` / `16.1` |
+| **Small (~50 KB)** | 3-Tier | ECDSA | `48.4 KB` | `3.03%` | `1,218.6 ± 339.3` | `1,767.9` | `24.5` | `0.64` / `0.23` |
+| **Small (~50 KB)** | 2-Tier | ML-DSA-44 | `49.9 KB` | `0.00%` | `873.0 ± 370.8` | `1,513.6` | `187.0` | `108.3` / `—` |
+| **Small (~50 KB)** | 2-Tier | ECDSA | `49.9 KB` | `0.00%` | `706.5 ± 241.0` | `1,079.4` | `181.2` | `0.30` / `—` |
+| **Medium (~500 KB)** | 3-Tier | ML-DSA-44 | `207.1 KB` | **`58.80%`** | `1,557.7 ± 286.2` | `1,986.3` | `136.3` | `32.1` / `16.2` |
+| **Medium (~500 KB)** | 3-Tier | ECDSA | `207.1 KB` | **`58.80%`** | `1,603.9 ± 582.9` | `2,486.7` | `117.4` | `0.18` / `0.24` |
+| **Medium (~500 KB)** | 2-Tier | ML-DSA-44 | `502.6 KB` | `0.00%` | `2,752.2 ± 266.8` | `3,257.7` | `1,898.6` | `101.5` / `—` |
+| **Medium (~500 KB)** | 2-Tier | ECDSA | `502.6 KB` | `0.00%` | `2,543.9 ± 107.0` | `2,706.9` | `1,892.2` | `0.23` / `—` |
+| **High-Res (~3.4 MB)** | 3-Tier | ML-DSA-44 | `210.6 KB` | **`93.93%`** | `2,001.1 ± 741.8` | `3,186.1` | `243.0` | `26.2` / `16.5` |
+| **High-Res (~3.4 MB)** | 3-Tier | ECDSA | `210.6 KB` | **`93.93%`** | `1,794.1 ± 588.6` | `2,967.2` | `213.1` | `0.40` / `0.22` |
+| **High-Res (~3.4 MB)** | 2-Tier | ML-DSA-44 | `3,469.7 KB` | `0.00%` | `5,193.5 ± 1656.5` | `7,580.1` | `2,292.6` | `175.9` / `—` |
+| **High-Res (~3.4 MB)** | 2-Tier | ECDSA | `3,469.7 KB` | `0.00%` | `4,631.9 ± 447.2` | `5,314.8` | `2,247.1` | `0.30` / `—` |
+
+### Key Findings & Methodological Notes
+* **Bandwidth Savings:** Edge downscaling (`MAX_IMAGE_DIM=1280`) and redaction cut upstream payload by **58.80%** on medium images and **93.93%** on high-res smartphone photos (`3,469.7 KB → 210.6 KB`).
+* **Latency Crossover:** On tiny `~50 KB` payloads, 2-Tier avoids the extra Edge hop (`706–873 ms` vs. `1,219–1,375 ms`), though 3-Tier still preserves local privacy. Starting at **Medium (~500 KB)** and **High-Res (~3.4 MB)**, 3-Tier becomes **~1.6×–1.8×** and **~2.6× faster** end-to-end because local YuNet redaction (`~117–243 ms`) and reduced upload size outweigh the extra hop compared to serverless Cloud Run CPU redaction + full-payload transfer (`~2.5–5.2 s`).
+* **Detection Consistency:** Edge YuNet detected all `8/8` faces across all three tiers, whereas the 2-Tier Cloud Haar Cascade detector varied (`1` on Small, `11` on Medium, `10` on High-Res).
+* **Post-Quantum Overhead (`ML-DSA-44`):** Signature size increases from `~71 B` (ECDSA DER) to `2,420 B` (negligible relative to `~210 KB` images). `dilithium-py` is a pure-Python implementation, yielding `~26–32 ms` Edge signing (`~102–176 ms` on Cloud Run CPU) and `~16 ms` verification, compared to `<1 ms` expected in native C/`liboqs` implementations.
+
+![Latency Breakdown](benchmark/results/charts/latency_breakdown.png)
+![Bandwidth Savings](benchmark/results/charts/bandwidth_savings.png)
+![PQC Overhead](benchmark/results/charts/pqc_overhead.png)
 
 ---
 
 ## Roadmap
 
 - [x] **Phase 0 — Design & Cloud Setup:** Threat model (EUF-CMA), GCP project, Firebase Storage & Realtime Database.
-- [x] **Phase 1 — Edge Node:** Dockerized OpenCV redaction pipeline with ML-DSA-44 and ECDSA P-256 signing.
-- [x] **Phase 2 — Cloud Backend:** Cloud Run verification service (`/verify-and-store`, `/process-direct`) with Firebase persistence.
+- [x] **Phase 1 — Edge Node:** Dockerized OpenCV YuNet redaction pipeline with ML-DSA-44 and ECDSA P-256 signing.
+- [x] **Phase 2 — Cloud Backend:** Cloud Run verification service (`/verify-and-store`, `/process-direct`) with Firebase persistence and anti-replay hardening (`±300s` freshness + RTDB transaction lock).
 - [x] **Phase 3 — Android Client:** Kotlin/Compose app with live orientation sensors (`pitch`/`yaw`), architecture & algorithm toggles, redacted preview, and metrics readout.
-- [ ] **Phase 4 — Automated Benchmarking & Evaluation:** Warmed multi-run dataset collection, latency/bandwidth breakdown plots, and PQC overhead analysis.
+- [x] **Phase 4 — Automated Benchmarking & Evaluation:** Warmed multi-run dataset collection (`benchmark/results/`), latency/bandwidth/PQC charts, and adversarial security test suite (`tests/test_security.py`).
 
 ---
 
