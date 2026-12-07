@@ -18,6 +18,7 @@ CLOUD_URL = os.environ.get("CLOUD_URL", "").rstrip("/")
 
 @app.route("/health", methods=["GET"])
 def health():
+    """Health check endpoint exposing Edge node identity and upstream Cloud URL."""
     return jsonify(
         {
             "status": "ok",
@@ -30,17 +31,27 @@ def health():
 
 @app.route("/public-keys", methods=["GET"])
 def public_keys():
+    """Returns the Edge node's public keys for signature verification."""
     return jsonify({"edge_id": EDGE_ID, "public_keys": get_public_keys()})
 
 
 @app.route("/process", methods=["POST"])
 def process_image():
+    """
+    3-Tier Edge processing endpoint:
+      1. Redacts sensitive regions (faces) locally and discards the raw image.
+      2. Builds and signs a cryptographic manifest (ML-DSA-44 or ECDSA P-256).
+      3. Forwards the redacted image and signature to the Cloud Run verifier.
+    """
     t_start = time.perf_counter()
 
     if "image" not in request.files:
-        return jsonify({"error": "Campo 'image' mancante"}), 400
+        return jsonify({"error": "Missing 'image' field"}), 400
 
     image_bytes = request.files["image"].read()
+    if not image_bytes:
+        return jsonify({"error": "Uploaded image is empty"}), 400
+
     uid = request.form.get("uid", "test-user")
     algorithm = request.form.get("algorithm", "ML-DSA-44")
     forward_to_cloud = request.form.get("forward_to_cloud", "true").lower() == "true"
@@ -49,15 +60,19 @@ def process_image():
     try:
         device_metadata = json.loads(raw_meta)
     except json.JSONDecodeError:
-        return jsonify({"error": "Campo 'metadata' non è un JSON valido"}), 400
+        return jsonify({"error": "Field 'metadata' is not valid JSON"}), 400
 
-    # 1. Redazione locale (OpenCV) + eliminazione riferimento all'originale
+    # 1. Local privacy redaction (OpenCV YuNet) and immediate disposal of raw image bytes
     orig_size = len(image_bytes)
     orig_hash = sha256_hex(image_bytes)
-    redacted_bytes, bboxes, cv_ms = redact_image(image_bytes)
-    del image_bytes
+    try:
+        redacted_bytes, bboxes, cv_ms = redact_image(image_bytes)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    finally:
+        del image_bytes
 
-    # 2. Costruzione manifest + firma digitale
+    # 2. Build authenticated manifest and compute digital signature (Hash-then-Sign)
     redacted_hash = sha256_hex(redacted_bytes)
     capture_id = str(uuid.uuid4())
     manifest = {
@@ -87,7 +102,7 @@ def process_image():
         "total_edge_ms": edge_only_ms,
     }
 
-    # 3. Inoltro al Cloud Run (/verify-and-store) se CLOUD_URL è configurato
+    # 3. Forward redacted payload and signature to Cloud Run (/verify-and-store)
     cloud_result = None
     edge_to_cloud_ms = None
 
@@ -110,7 +125,7 @@ def process_image():
                 return (
                     jsonify(
                         {
-                            "error": "Verifica o salvataggio Cloud fallito",
+                            "error": "Cloud verification or storage failed",
                             "cloud_status": resp.status_code,
                             "cloud_body": resp.text,
                         }
@@ -119,7 +134,7 @@ def process_image():
                 )
             cloud_result = resp.json()
         except requests.RequestException as exc:
-            return jsonify({"error": f"Errore connessione al Cloud: {exc}"}), 502
+            return jsonify({"error": f"Failed to reach Cloud backend: {exc}"}), 502
 
     total_pipeline_ms = round((time.perf_counter() - t_start) * 1000, 3)
 
@@ -143,6 +158,7 @@ def process_image():
 
 @app.route("/verify", methods=["POST"])
 def verify_local():
+    """Local verification helper to check image integrity and manifest signature."""
     data = request.get_json(force=True)
     manifest = data["manifest"]
     sig_b64 = data["signature_b64"]
