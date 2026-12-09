@@ -52,15 +52,22 @@ edgesign/
 │       └── java/com/edgesign/app/MainActivity.kt
 ├── edge/                     # Tier 2: Containerized Edge node (Flask, OpenCV, ML-DSA-44/ECDSA)
 │   ├── app.py
+│   ├── crypto_utils.py
+│   ├── redaction.py
 │   ├── Dockerfile
 │   ├── requirements.txt
+│   ├── models/               # YuNet ONNX face detector
 │   └── keys/                 # Local private/public keys (git-ignored)
-└── cloud/                    # Tier 3: Serverless Cloud Run backend + Firebase integration
-    ├── app.py
-    ├── Dockerfile
-    ├── requirements.txt
-    ├── edge_public_keys/     # Registered trusted Edge public keys
-    └── serviceAccountKey.json # Firebase Admin credentials (git-ignored)
+├── cloud/                    # Tier 3: Serverless Cloud Run backend + Firebase integration
+│   ├── app.py
+│   ├── crypto_utils.py
+│   ├── firebase_client.py
+│   ├── redaction.py
+│   ├── Dockerfile
+│   ├── requirements.txt
+│   ├── models/               # YuNet ONNX face detector (aligned with Edge)
+│   ├── edge_public_keys/     # Registered trusted Edge public keys
+│   └── serviceAccountKey.json # Local Firebase Admin credentials (git-ignored)
 ├── tests/                    # Adversarial security & anti-replay E2E suite
 │   └── test_security.py
 └── benchmark/                # Phase 4 benchmarking harness, assets & charts
@@ -89,20 +96,31 @@ edgesign/
 * **Google Cloud SDK (`gcloud`)** & a Firebase project with Storage and Realtime Database enabled
 * **Android Studio** (Kotlin DSL, Min SDK API 26+)
 
-### 1. Cloud Backend (`cloud/`)
-1. Place your Firebase Admin service account JSON at `cloud/serviceAccountKey.json` *(excluded from Git)*.
+### 1. Edge Key Bootstrap (Fresh Setup Only)
+`edge/keys/` is excluded from Git. On a fresh machine (without the original private keys), generate an Edge keypair first and register its public keys with the Cloud backend:
+```bash
+cd edge
+mkdir -p keys
+KEYS_DIR=./keys python3 -c "import crypto_utils"
+cp keys/ecdsa_public.pem keys/mldsa_public.key ../cloud/edge_public_keys/
+```
+*(Skip this step if `cloud/edge_public_keys/` already matches your existing `edge/keys/`.)*
+
+### 2. Cloud Backend (`cloud/`)
+1. Ensure Firebase Storage and Realtime Database are enabled in your GCP project, and verify the Cloud Run service account has access to both (for local runs of `cloud/app.py`, place your key at `cloud/serviceAccountKey.json` and set `FIREBASE_CRED_PATH`; `cloud/.dockerignore` excludes `serviceAccountKey.json` from Cloud Run builds).
 2. Ensure the trusted Edge public keys are present under `cloud/edge_public_keys/`.
-3. Deploy to Google Cloud Run:
+3. Deploy to Google Cloud Run with the required Firebase environment variables:
    ```bash
    cd cloud
    gcloud run deploy edgesign-cloud \
      --source . \
      --region europe-west1 \
-     --allow-unauthenticated
+     --allow-unauthenticated \
+     --set-env-vars FIREBASE_DB_URL="https://<PROJECT_ID>-default-rtdb.<REGION>.firebasedatabase.app",FIREBASE_STORAGE_BUCKET="<PROJECT_ID>.firebasestorage.app"
    ```
 4. Copy the deployed service URL (referred to below as `<CLOUD_RUN_URL>`).
 
-### 2. Edge Node (`edge/`)
+### 3. Edge Node (`edge/`)
 
 **Option A — Docker (recommended):**
 ```bash
@@ -120,25 +138,26 @@ docker run --rm \
 cd edge
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-PORT=5001 CLOUD_URL="<CLOUD_RUN_URL>" python app.py
+KEYS_DIR=./keys PORT=5001 CLOUD_URL="<CLOUD_RUN_URL>" python app.py
 ```
 
 Verify the Edge node is reachable:
 ```bash
-curl [http://127.0.0.1:5001/health](http://127.0.0.1:5001/health)
+curl http://127.0.0.1:5001/health
 ```
 
-### 3. Android Client (`android/`)
-1. Open `edgesign/android` in **Android Studio** and allow Gradle to sync.
-2. In `app/src/main/java/com/edgesign/app/MainActivity.kt`, set `EDGE_URL` and `CLOUD_URL` to match your environment:
-   * **Android Emulator (default):** `http://10.0.2.2:5001/process`
+### 4. Android Client (`android/`)
+1. Open `edgeSign/android` in **Android Studio** and allow Gradle to sync.
+2. Check [`MainActivity.kt`](android/app/src/main/java/com/edgesign/app/MainActivity.kt): `CLOUD_URL` points to your Cloud Run `/process-direct` endpoint, while `DEFAULT_EDGE_URL` defaults to `http://127.0.0.1:5001/process`.
+3. Connect the app to your Edge node according to your environment (you can change the Edge URL directly in-app via the **`Edge IP`** button without recompiling):
    * **Android Emulator via ADB tunnel** *(recommended if a VPN or firewall blocks `10.0.2.2`)*:
      ```bash
      adb reverse tcp:5001 tcp:5001
      ```
-     and set `EDGE_URL = "http://127.0.0.1:5001/process"`.
-   * **Physical device on the same LAN:** `http://<HOST_LAN_IP>:5001/process`.
-3. Run the app on an emulator or physical device, select an image from **Gallery** or **Camera**, choose the pipeline (**Edge 3-Tier** vs **Cloud 2-Tier**) and algorithm (**ML-DSA-44** vs **ECDSA**), and tap **Sign & Upload**.
+     and keep `http://127.0.0.1:5001/process`.
+   * **Android Emulator (direct host alias):** set `Edge IP` to `http://10.0.2.2:5001/process`.
+   * **Physical device on the same LAN:** set `Edge IP` to `http://<HOST_LAN_IP>:5001/process`.
+4. Run the app on an emulator or physical device, select an image from **Gallery** or **Camera (Full-Res)**, choose the pipeline (**Edge 3-Tier** vs **Cloud 2-Tier**) and algorithm (**ML-DSA-44** vs **ECDSA P-256**), and tap **Redact, Sign & Upload**.
 
 ---
 
@@ -148,7 +167,7 @@ curl [http://127.0.0.1:5001/health](http://127.0.0.1:5001/health)
 1. **Freshness Window (`±300s`, `MAX_MANIFEST_AGE_SEC`):** validates `capture_id` (UUID) and `timestamp_utc` (timezone-aware ISO-8601) before running signature verification (`403` on missing, malformed, or stale manifests).
 2. **Atomic Replay Lock:** after signature verification and prior to Firebase Storage upload, atomically claims `used_capture_ids/{capture_id}` via a Firebase Realtime Database `transaction()` (`409` on duplicate/replay, safe across stateless Cloud Run instances).
 
-Run the end-to-end adversarial suite (against local Edge + deployed Cloud Run) for both `ML-DSA-44` and `ECDSA`:
+Run the end-to-end adversarial suite (requires the local Edge node on `http://127.0.0.1:5001`, deployed Cloud Run, and `pip install requests`) for both `ML-DSA-44` and `ECDSA`:
 ```bash
 python3 tests/test_security.py
 ```
@@ -160,7 +179,7 @@ Covers 1-bit image flip, metadata tampering (`device_metadata.pitch`), recompute
 
 Benchmarks were executed across **3 image size tiers** (`480×320` / `51.1 KB`, `2048×1365` / `514.7 KB`, `4941×3294` / `3.55 MB`, derived from the same 8-face portrait), **2 architectures** (`3-Tier` Edge+Cloud vs. `2-Tier` direct-to-Cloud), and **2 signature schemes** (`ML-DSA-44` vs. `ECDSA P-256`). Cold/warm-up probes were isolated from **15 interleaved warm iterations** per configuration (`180` warm runs total).
 
-Reproduce the full benchmark or regenerate charts from `benchmark/results/raw_runs.csv`:
+Reproduce the full benchmark (requires the local Edge node running, deployed Cloud Run, and `pip install requests matplotlib numpy`) or regenerate charts from `benchmark/results/raw_runs.csv`:
 ```bash
 python3 benchmark/run_benchmark.py --runs 15
 python3 benchmark/run_benchmark.py --replot-only
