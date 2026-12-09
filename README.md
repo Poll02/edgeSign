@@ -7,9 +7,13 @@
 ![Firebase](https://img.shields.io/badge/Storage-Firebase-FFCA28?logo=firebase&logoColor=black)
 ![PQC](https://img.shields.io/badge/Crypto-ML--DSA--44%20(FIPS%20204)%20%7C%20ECDSA%20P--256-0A7E07)
 
-**EdgeSign** is a 3-tier, privacy-preserving media capture and cryptographic provenance system. Sensitive visual content (faces) is redacted locally on a trusted **Edge node** before leaving the local network, then authenticated with **post-quantum digital signatures (ML-DSA-44)** or classical **ECDSA (P-256)** and verified on a serverless **Cloud Run** backend before storage in **Firebase**.
+**EdgeSign** is a 3-tier, privacy-preserving media capture and cryptographic provenance system. Sensitive visual content (faces) is redacted locally on a trusted **Edge node** before leaving the local network, then authenticated with **post-quantum digital signatures (ML-DSA-44)** or classical **ECDSA (P-256)** and verified on a serverless **Cloud Run** backend before storage in **Firebase**. The edge node only guarantees that the output image is exactly the redaction of the clear image he receives. Guaranteeing exact provenance (e.g. from a physical camera, place or time) is an harder problem that is out of the scope of this project.
+
+> **Academic Context:** Developed as a project for the **[Mobile, Edge and Cloud Computing](https://corsidilaurea.uniroma1.it/en/corso/2024/33515/insegnamento/10620854)** course (M.Sc. in *Engineering in Computer Science*) at **Sapienza University of Rome** ([course page](https://sites.google.com/a/uniroma1.it/roberto-beraldi/teaching/mobile-applications-and-cloud-computing)).
 
 The repository also includes a **2-tier direct-to-cloud baseline** to benchmark end-to-end latency, bandwidth savings, and post-quantum cryptographic overhead against the 3-tier architecture.
+
+The project is 
 
 ---
 
