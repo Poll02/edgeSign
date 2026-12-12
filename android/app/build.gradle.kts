@@ -54,4 +54,9 @@ dependencies {
     debugImplementation(libs.androidx.compose.ui.tooling)
     // HTTP client for multipart uploads to Edge and Cloud Run endpoints
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    // CameraX for inline live viewfinder and shutter-bound sensor capture
+    implementation(libs.androidx.camera.core)
+    implementation(libs.androidx.camera.camera2)
+    implementation(libs.androidx.camera.lifecycle)
+    implementation(libs.androidx.camera.view)
 }

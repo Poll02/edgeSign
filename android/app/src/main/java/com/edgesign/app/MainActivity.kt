@@ -1,6 +1,8 @@
 package com.edgesign.app
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
@@ -18,14 +20,22 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageCapture
+import androidx.camera.core.ImageCaptureException
+import androidx.camera.core.Preview
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -46,13 +56,14 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -69,10 +80,13 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.core.content.FileProvider
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.LifecycleOwner
 import com.edgesign.app.ui.theme.AmberPqc
 import com.edgesign.app.ui.theme.BlueCv
 import com.edgesign.app.ui.theme.CoralVerify
@@ -200,6 +214,7 @@ data class UploadResult(
 @Composable
 fun EdgeSignScreen(pitch: Float, yaw: Float) {
     val context = LocalContext.current
+    val lifecycleOwner = remember(context) { context as LifecycleOwner }
     val prefs = remember { context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) }
     val scope = rememberCoroutineScope()
     val scrollState = rememberScrollState()
@@ -212,17 +227,50 @@ fun EdgeSignScreen(pitch: Float, yaw: Float) {
     var mode by remember { mutableStateOf("EDGE") } // "EDGE" (3-Tier) or "CLOUD" (2-Tier)
     var algorithm by remember { mutableStateOf("ML-DSA-44") } // "ML-DSA-44" or "ECDSA"
 
+    var hasCameraPermission by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.CAMERA
+            ) == PackageManager.PERMISSION_GRANTED
+        )
+    }
+    var lensFacing by remember { mutableIntStateOf(CameraSelector.LENS_FACING_BACK) }
+    var imageCapture by remember { mutableStateOf<ImageCapture?>(null) }
+    var cameraError by remember { mutableStateOf<String?>(null) }
+    var isCapturing by remember { mutableStateOf(false) }
+
     var selectedBytes by remember { mutableStateOf<ByteArray?>(null) }
     var previewBitmap by remember { mutableStateOf<Bitmap?>(null) }
-    var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
-    var previewTab by remember { mutableIntStateOf(0) } // 0=After, 1=Before, 2=Split
+    var captureSource by remember { mutableStateOf("camera") } // "camera" or "gallery_test"
+    var capturedPitch by remember { mutableFloatStateOf(pitch) }
+    var capturedYaw by remember { mutableFloatStateOf(yaw) }
+    var previewTab by remember { mutableIntStateOf(0) } // 0=After, 1=Before, 2=Compare
 
     var isLoading by remember { mutableStateOf(false) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
     var result by remember { mutableStateOf<UploadResult?>(null) }
     var showRawJson by remember { mutableStateOf(false) }
 
-    // Gallery picker: preserves raw JPEG bytes for accurate bandwidth benchmarking
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasCameraPermission = granted
+        if (!granted) {
+            cameraError = "Camera permission denied. Grant permission or use Gallery (for testing)."
+        } else {
+            cameraError = null
+        }
+    }
+
+    // Request camera permission automatically on first launch if not yet granted
+    LaunchedEffect(Unit) {
+        if (!hasCameraPermission) {
+            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
+
+    // Gallery picker kept strictly as a secondary convenience for emulator testing
     val galleryLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent()
     ) { uri: Uri? ->
@@ -238,6 +286,9 @@ fun EdgeSignScreen(pitch: Float, yaw: Float) {
                 if (loaded.first != null) {
                     selectedBytes = loaded.first
                     previewBitmap = loaded.second
+                    captureSource = "gallery_test"
+                    capturedPitch = pitch
+                    capturedYaw = yaw
                     result = null
                     errorMsg = null
                     showRawJson = false
@@ -246,29 +297,55 @@ fun EdgeSignScreen(pitch: Float, yaw: Float) {
         }
     }
 
-    // Full-resolution camera capture via FileProvider
-    val cameraLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.TakePicture()
-    ) { success: Boolean ->
-        val uri = pendingCameraUri
-        if (success && uri != null) {
-            scope.launch {
-                val loaded = withContext(Dispatchers.IO) {
-                    val bytes = context.contentResolver.openInputStream(uri)?.use { stream ->
-                        stream.readBytes()
+    fun captureFromLiveCamera() {
+        val captureUseCase = imageCapture ?: return
+        if (isCapturing) return
+
+        // Freeze sensor attitude at the exact shutter moment
+        val shutterPitch = pitch
+        val shutterYaw = yaw
+        isCapturing = true
+        cameraError = null
+
+        val capturesDir = File(context.cacheDir, "captures").apply { mkdirs() }
+        val tempFile = File(capturesDir, "shutter_${System.currentTimeMillis()}.jpg")
+        val outputOptions = ImageCapture.OutputFileOptions.Builder(tempFile).build()
+
+        captureUseCase.takePicture(
+            outputOptions,
+            ContextCompat.getMainExecutor(context),
+            object : ImageCapture.OnImageSavedCallback {
+                override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
+                    scope.launch {
+                        val loaded = withContext(Dispatchers.IO) {
+                            val bytes = runCatching { tempFile.readBytes() }.getOrNull()
+                            tempFile.delete()
+                            val bmp = bytes?.let { raw -> decodeSampledBitmap(raw, maxDim = 1440) }
+                            Pair(bytes, bmp)
+                        }
+                        if (loaded.first != null && loaded.second != null) {
+                            selectedBytes = loaded.first
+                            previewBitmap = loaded.second
+                            captureSource = "camera"
+                            capturedPitch = shutterPitch
+                            capturedYaw = shutterYaw
+                            result = null
+                            errorMsg = null
+                            showRawJson = false
+                        } else {
+                            cameraError = "Failed to decode captured photo."
+                        }
+                        isCapturing = false
                     }
-                    val bmp = bytes?.let { raw -> decodeSampledBitmap(raw, maxDim = 1440) }
-                    Pair(bytes, bmp)
                 }
-                if (loaded.first != null) {
-                    selectedBytes = loaded.first
-                    previewBitmap = loaded.second
-                    result = null
-                    errorMsg = null
-                    showRawJson = false
+
+                override fun onError(exception: ImageCaptureException) {
+                    tempFile.delete()
+                    cameraError = exception.message ?: "Camera capture failed"
+                    isCapturing = false
                 }
             }
-        }
+        )
     }
 
     Scaffold(containerColor = SlateBg) { innerPadding ->
@@ -308,18 +385,43 @@ fun EdgeSignScreen(pitch: Float, yaw: Float) {
                 onAlgorithmChange = { algorithm = it }
             )
 
-            CaptureAndPreviewCard(
+            LiveCaptureCard(
+                lifecycleOwner = lifecycleOwner,
+                hasCameraPermission = hasCameraPermission,
+                lensFacing = lensFacing,
+                isCapturing = isCapturing,
+                cameraError = cameraError,
+                livePitch = pitch,
+                liveYaw = yaw,
+                capturedPitch = capturedPitch,
+                capturedYaw = capturedYaw,
+                captureSource = captureSource,
                 selectedBytes = selectedBytes,
                 previewBitmap = previewBitmap,
                 result = result,
                 previewTab = previewTab,
                 onPreviewTabChange = { previewTab = it },
-                onPickGallery = { galleryLauncher.launch("image/*") },
-                onCaptureCamera = {
-                    val uri = createTempCaptureUri(context)
-                    pendingCameraUri = uri
-                    cameraLauncher.launch(uri)
-                }
+                onRequestCameraPermission = {
+                    cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                },
+                onFlipCamera = {
+                    lensFacing = if (lensFacing == CameraSelector.LENS_FACING_BACK) {
+                        CameraSelector.LENS_FACING_FRONT
+                    } else {
+                        CameraSelector.LENS_FACING_BACK
+                    }
+                },
+                onImageCaptureReady = { imageCapture = it },
+                onCameraBindError = { cameraError = it },
+                onShutterClick = { captureFromLiveCamera() },
+                onRetake = {
+                    selectedBytes = null
+                    previewBitmap = null
+                    result = null
+                    errorMsg = null
+                    showRawJson = false
+                },
+                onPickGalleryForTesting = { galleryLauncher.launch("image/*") }
             )
 
             Button(
@@ -327,6 +429,8 @@ fun EdgeSignScreen(pitch: Float, yaw: Float) {
                     val bytes = selectedBytes ?: return@Button
                     val targetUrl = if (mode == "EDGE") edgeUrl.trim() else CLOUD_URL
                     val uid = if (mode == "EDGE") "android-3tier" else "android-2tier"
+                    val uploadPitch = if (captureSource == "camera") capturedPitch else pitch
+                    val uploadYaw = if (captureSource == "camera") capturedYaw else yaw
 
                     isLoading = true
                     errorMsg = null
@@ -341,8 +445,9 @@ fun EdgeSignScreen(pitch: Float, yaw: Float) {
                                 imageBytes = bytes,
                                 uid = uid,
                                 algorithm = algorithm,
-                                pitch = pitch,
-                                yaw = yaw
+                                pitch = uploadPitch,
+                                yaw = uploadYaw,
+                                captureSource = captureSource
                             )
                             result = res
                             previewTab = if (res.redactedBitmap != null) 0 else 1
@@ -649,15 +754,32 @@ private fun SelectorTile(
 }
 
 @Composable
-private fun CaptureAndPreviewCard(
+private fun LiveCaptureCard(
+    lifecycleOwner: LifecycleOwner,
+    hasCameraPermission: Boolean,
+    lensFacing: Int,
+    isCapturing: Boolean,
+    cameraError: String?,
+    livePitch: Float,
+    liveYaw: Float,
+    capturedPitch: Float,
+    capturedYaw: Float,
+    captureSource: String,
     selectedBytes: ByteArray?,
     previewBitmap: Bitmap?,
     result: UploadResult?,
     previewTab: Int,
     onPreviewTabChange: (Int) -> Unit,
-    onPickGallery: () -> Unit,
-    onCaptureCamera: () -> Unit
+    onRequestCameraPermission: () -> Unit,
+    onFlipCamera: () -> Unit,
+    onImageCaptureReady: (ImageCapture?) -> Unit,
+    onCameraBindError: (String?) -> Unit,
+    onShutterClick: () -> Unit,
+    onRetake: () -> Unit,
+    onPickGalleryForTesting: () -> Unit
 ) {
+    val isLiveMode = previewBitmap == null
+
     Card(
         colors = CardDefaults.cardColors(containerColor = SlateSurface),
         border = BorderStroke(1.dp, SlateBorder),
@@ -666,7 +788,7 @@ private fun CaptureAndPreviewCard(
     ) {
         Column(
             modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -674,129 +796,373 @@ private fun CaptureAndPreviewCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "MEDIA INPUT",
+                    text = if (isLiveMode) "SENSOR-BOUND VIEWFINDER" else "CAPTURED FRAME",
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Bold,
                     letterSpacing = 1.sp,
                     color = TextMuted
                 )
-                selectedBytes?.let { raw ->
+                if (isLiveMode) {
                     StatusPill(
-                        label = formatBytes(raw.size.toLong()),
-                        bg = SlateSurfaceAlt,
-                        fg = TextPrimary
+                        label = if (hasCameraPermission) "LIVE CAMERA" else "PERMISSION NEEDED",
+                        bg = if (hasCameraPermission) EmeraldContainer else SlateSurfaceAlt,
+                        fg = if (hasCameraPermission) EmeraldVerified else AmberPqc
                     )
-                }
-            }
-
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                OutlinedButton(
-                    onClick = onPickGallery,
-                    shape = RoundedCornerShape(12.dp),
-                    border = BorderStroke(1.dp, SlateBorder),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Text("Gallery", color = TextPrimary, fontWeight = FontWeight.SemiBold)
-                }
-                OutlinedButton(
-                    onClick = onCaptureCamera,
-                    shape = RoundedCornerShape(12.dp),
-                    border = BorderStroke(1.dp, SlateBorder),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Text("Camera (Full-Res)", color = TextPrimary, fontWeight = FontWeight.SemiBold)
-                }
-            }
-
-            val redactedBmp = result?.redactedBitmap
-            if (redactedBmp != null && previewBitmap != null) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(SlateSurfaceAlt)
-                        .padding(4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    listOf("Redacted", "Original", "Compare").forEachIndexed { idx, label ->
-                        val active = previewTab == idx
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(if (active) CyanAccent else Color.Transparent)
-                                .clickable { onPreviewTabChange(idx) }
-                                .padding(vertical = 7.dp),
-                            contentAlignment = Alignment.Center
+                } else {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        selectedBytes?.let { raw ->
+                            StatusPill(
+                                label = formatBytes(raw.size.toLong()),
+                                bg = SlateSurfaceAlt,
+                                fg = TextPrimary
+                            )
+                        }
+                        Surface(
+                            onClick = onRetake,
+                            shape = RoundedCornerShape(999.dp),
+                            color = CyanAccent.copy(alpha = 0.16f),
+                            border = BorderStroke(1.dp, CyanAccent)
                         ) {
                             Text(
-                                text = label,
-                                fontSize = 12.sp,
+                                text = "Retake",
+                                color = CyanAccent,
+                                fontSize = 10.5.sp,
                                 fontWeight = FontWeight.Bold,
-                                color = if (active) Color(0xFF04131E) else TextMuted
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp)
                             )
                         }
                     }
                 }
+            }
 
-                when (previewTab) {
-                    0 -> PreviewImageFrame(
-                        bitmap = redactedBmp,
-                        badgeText = "${result.facesBlurred} faces blurred  •  ${formatBytes(result.redactedBytes)}"
+            if (isLiveMode) {
+                if (hasCameraPermission) {
+                    InlineCameraViewfinder(
+                        lifecycleOwner = lifecycleOwner,
+                        lensFacing = lensFacing,
+                        isCapturing = isCapturing,
+                        cameraError = cameraError,
+                        livePitch = livePitch,
+                        liveYaw = liveYaw,
+                        onFlipCamera = onFlipCamera,
+                        onImageCaptureReady = onImageCaptureReady,
+                        onCameraBindError = onCameraBindError,
+                        onShutterClick = onShutterClick
                     )
-                    1 -> PreviewImageFrame(
-                        bitmap = previewBitmap,
-                        badgeText = "Original raw  •  ${formatBytes(result.origBytes)}"
-                    )
-                    else -> Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text("Before (${formatBytes(result.origBytes)})", fontSize = 11.sp, color = TextMuted)
-                            Image(
-                                bitmap = previewBitmap.asImageBitmap(),
-                                contentDescription = "Original image",
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(170.dp)
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(SlateBg),
-                                contentScale = ContentScale.Crop
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(240.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(SlateSurfaceAlt)
+                            .padding(20.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text(
+                                text = "Enable camera access to bind live IMU sensors directly to each captured photo.",
+                                color = TextMuted,
+                                fontSize = 13.sp,
+                                textAlign = TextAlign.Center
                             )
-                        }
-                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text("After (${formatBytes(result.redactedBytes)})", fontSize = 11.sp, color = EmeraldVerified)
-                            Image(
-                                bitmap = redactedBmp.asImageBitmap(),
-                                contentDescription = "Redacted image",
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(170.dp)
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(SlateBg),
-                                contentScale = ContentScale.Crop
-                            )
+                            Button(
+                                onClick = onRequestCameraPermission,
+                                shape = RoundedCornerShape(10.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = CyanAccent,
+                                    contentColor = Color(0xFF04131E)
+                                )
+                            ) {
+                                Text("Enable Live Camera", fontWeight = FontWeight.Bold)
+                            }
                         }
                     }
                 }
-            } else if (previewBitmap != null) {
-                PreviewImageFrame(
-                    bitmap = previewBitmap,
-                    badgeText = "Ready to process  •  ${formatBytes((selectedBytes?.size ?: 0).toLong())}"
+            } else {
+                val redactedBmp = result?.redactedBitmap
+                if (redactedBmp != null) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(SlateSurfaceAlt)
+                            .padding(4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        listOf("Redacted", "Original", "Compare").forEachIndexed { idx, label ->
+                            val active = previewTab == idx
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (active) CyanAccent else Color.Transparent)
+                                    .clickable { onPreviewTabChange(idx) }
+                                    .padding(vertical = 7.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = label,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (active) Color(0xFF04131E) else TextMuted
+                                )
+                            }
+                        }
+                    }
+
+                    when (previewTab) {
+                        0 -> PreviewImageFrame(
+                            bitmap = redactedBmp,
+                            badgeText = "${result.facesBlurred} faces blurred  •  ${formatBytes(result.redactedBytes)}"
+                        )
+                        1 -> PreviewImageFrame(
+                            bitmap = previewBitmap,
+                            badgeText = "Original raw  •  ${formatBytes(result.origBytes)}"
+                        )
+                        else -> Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text("Before (${formatBytes(result.origBytes)})", fontSize = 11.sp, color = TextMuted)
+                                Image(
+                                    bitmap = previewBitmap.asImageBitmap(),
+                                    contentDescription = "Original image",
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(180.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(SlateBg),
+                                    contentScale = ContentScale.Crop
+                                )
+                            }
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text("After (${formatBytes(result.redactedBytes)})", fontSize = 11.sp, color = EmeraldVerified)
+                                Image(
+                                    bitmap = redactedBmp.asImageBitmap(),
+                                    contentDescription = "Redacted image",
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(180.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(SlateBg),
+                                    contentScale = ContentScale.Crop
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    val badge = if (captureSource == "camera") {
+                        String.format(
+                            Locale.US,
+                            "Shutter locked • Pitch %+.1f° | Yaw %+.1f°",
+                            capturedPitch,
+                            capturedYaw
+                        )
+                    } else {
+                        "Gallery import (testing) • ${formatBytes((selectedBytes?.size ?: 0).toLong())}"
+                    }
+                    PreviewImageFrame(bitmap = previewBitmap, badgeText = badge)
+                }
+            }
+
+            // Secondary muted action strictly for emulator / convenience testing
+            Box(
+                modifier = Modifier.fillMaxWidth(),
+                contentAlignment = Alignment.Center
+            ) {
+                TextButton(
+                    onClick = onPickGalleryForTesting,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp)
+                ) {
+                    Text(
+                        text = "Gallery (for testing)",
+                        fontSize = 12.sp,
+                        color = TextMuted
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun InlineCameraViewfinder(
+    lifecycleOwner: LifecycleOwner,
+    lensFacing: Int,
+    isCapturing: Boolean,
+    cameraError: String?,
+    livePitch: Float,
+    liveYaw: Float,
+    onFlipCamera: () -> Unit,
+    onImageCaptureReady: (ImageCapture?) -> Unit,
+    onCameraBindError: (String?) -> Unit,
+    onShutterClick: () -> Unit
+) {
+    val context = LocalContext.current
+    val cameraProviderFuture = remember { ProcessCameraProvider.getInstance(context) }
+    var previewView by remember { mutableStateOf<PreviewView?>(null) }
+
+    DisposableEffect(previewView, lifecycleOwner, lensFacing) {
+        val pv = previewView
+        if (pv != null) {
+            val executor = ContextCompat.getMainExecutor(context)
+            cameraProviderFuture.addListener(
+                {
+                    runCatching {
+                        val cameraProvider = cameraProviderFuture.get()
+                        val preview = Preview.Builder().build().also {
+                            it.surfaceProvider = pv.surfaceProvider
+                        }
+                        val capture = ImageCapture.Builder()
+                            .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+                            .build()
+
+                        val requestedSelector = CameraSelector.Builder()
+                            .requireLensFacing(lensFacing)
+                            .build()
+                        val activeSelector = when {
+                            cameraProvider.hasCamera(requestedSelector) -> requestedSelector
+                            cameraProvider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA) ->
+                                CameraSelector.DEFAULT_BACK_CAMERA
+                            cameraProvider.hasCamera(CameraSelector.DEFAULT_FRONT_CAMERA) ->
+                                CameraSelector.DEFAULT_FRONT_CAMERA
+                            else -> throw IllegalStateException("No camera available on this device")
+                        }
+
+                        cameraProvider.unbindAll()
+                        cameraProvider.bindToLifecycle(
+                            lifecycleOwner,
+                            activeSelector,
+                            preview,
+                            capture
+                        )
+                        onImageCaptureReady(capture)
+                        onCameraBindError(null)
+                    }.onFailure { exc ->
+                        onImageCaptureReady(null)
+                        onCameraBindError(exc.message ?: "Unable to initialize camera")
+                    }
+                },
+                executor
+            )
+        }
+
+        onDispose {
+            onImageCaptureReady(null)
+            if (cameraProviderFuture.isDone) {
+                runCatching { cameraProviderFuture.get().unbindAll() }
+            }
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(290.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(SlateBg)
+    ) {
+        AndroidView(
+            factory = { ctx ->
+                PreviewView(ctx).apply {
+                    implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+                    scaleType = PreviewView.ScaleType.FILL_CENTER
+                }.also { previewView = it }
+            },
+            modifier = Modifier.fillMaxSize()
+        )
+
+        // Top-left live sensor HUD
+        Surface(
+            color = Color(0xB30B101B),
+            shape = RoundedCornerShape(8.dp),
+            modifier = Modifier
+                .align(Alignment.TopStart)
+                .padding(10.dp)
+        ) {
+            Text(
+                text = String.format(Locale.US, "P %+.1f°  Y %+.1f°", livePitch, liveYaw),
+                color = CyanAccent,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                fontFamily = FontFamily.Monospace,
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+            )
+        }
+
+        // Top-right camera lens switcher
+        Surface(
+            onClick = onFlipCamera,
+            color = Color(0xB30B101B),
+            shape = RoundedCornerShape(8.dp),
+            border = BorderStroke(1.dp, SlateBorder),
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(10.dp)
+        ) {
+            Text(
+                text = if (lensFacing == CameraSelector.LENS_FACING_BACK) "Front Cam" else "Back Cam",
+                color = TextPrimary,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+            )
+        }
+
+        cameraError?.let { err ->
+            Surface(
+                color = ErrorContainer.copy(alpha = 0.92f),
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .padding(horizontal = 16.dp)
+            ) {
+                Text(
+                    text = err,
+                    color = ErrorText,
+                    fontSize = 12.sp,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.padding(12.dp)
+                )
+            }
+        }
+
+        // Bottom-center circular shutter button
+        Box(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = 14.dp)
+                .size(64.dp)
+                .clip(CircleShape)
+                .border(3.dp, Color.White, CircleShape)
+                .background(Color(0x550B101B))
+                .clickable(enabled = !isCapturing && cameraError == null) { onShutterClick() },
+            contentAlignment = Alignment.Center
+        ) {
+            if (isCapturing) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(26.dp),
+                    strokeWidth = 2.5.dp,
+                    color = CyanAccent
                 )
             } else {
                 Box(
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .height(130.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(SlateSurfaceAlt),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = "Select a photo from Gallery or capture with Camera",
-                        color = TextMuted,
-                        fontSize = 13.sp
-                    )
-                }
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .background(Color.White)
+                )
             }
         }
     }
@@ -807,7 +1173,7 @@ private fun PreviewImageFrame(bitmap: Bitmap, badgeText: String) {
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .height(210.dp)
+            .height(230.dp)
             .clip(RoundedCornerShape(12.dp))
             .background(SlateBg)
     ) {
@@ -1118,16 +1484,6 @@ private fun StatusPill(label: String, bg: Color, fg: Color) {
     }
 }
 
-private fun createTempCaptureUri(context: Context): Uri {
-    val capturesDir = File(context.cacheDir, "captures").apply { mkdirs() }
-    val imageFile = File(capturesDir, "capture_${System.currentTimeMillis()}.jpg")
-    return FileProvider.getUriForFile(
-        context,
-        "${context.packageName}.fileprovider",
-        imageFile
-    )
-}
-
 private fun decodeSampledBitmap(bytes: ByteArray, maxDim: Int): Bitmap? {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
@@ -1174,7 +1530,8 @@ private suspend fun uploadImage(
     uid: String,
     algorithm: String,
     pitch: Float,
-    yaw: Float
+    yaw: Float,
+    captureSource: String
 ): UploadResult = withContext(Dispatchers.IO) {
     val clientLabel = if (Build.FINGERPRINT.contains("generic") || Build.MODEL.contains("Emulator")) {
         "android-emulator"
@@ -1185,6 +1542,7 @@ private suspend fun uploadImage(
         .put("pitch", pitch.toDouble())
         .put("yaw", yaw.toDouble())
         .put("client", clientLabel)
+        .put("capture_source", captureSource)
         .toString()
 
     val requestBody = MultipartBody.Builder()
